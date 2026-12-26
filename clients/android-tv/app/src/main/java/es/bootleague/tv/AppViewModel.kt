@@ -542,6 +542,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /**
+     * Elige la siguiente fuente disponible para "Probar siguiente fuente" durante un corte.
+     * Prioriza la lógica de failover sin imponer selección manual.
+     */
+    fun pickNextAlternativeSource(active: ActivePlayback): Source? {
+        if (active.sources.size <= 1) return null
+        pickFailover(active)?.let { return it }
+        val ordered = SourceOrdering.sortSourcesForPlayback(active.sources, _playerRound.failedSourceIds)
+        return ordered.firstOrNull { it.id != active.source.id }
+    }
+
     fun markAttempt(sourceId: String) {
         _playerRound.attemptedSourceIds.add(sourceId)
         _playerRound.healthReportedForAttempt = false

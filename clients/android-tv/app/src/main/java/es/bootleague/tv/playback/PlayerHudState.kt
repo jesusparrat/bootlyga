@@ -10,34 +10,87 @@ data class PlayerHudState(
     val sourcePickerOpen: Boolean = false,
     val isBuffering: Boolean = true,
     val hasRenderedFirstFrame: Boolean = false,
+    val rebufferStartedAtMs: Long? = null,
+    val showNextSourceAction: Boolean = false,
     val autoHideToken: Int = 0,
 )
 
 /**
  * Máquina de estados pura para el HUD del reproductor en Android TV.
  * - El HUD nunca se queda atascado tras empezar el vídeo: se oculta solo tras AUTO_HIDE_MS.
- * - El rebuffering tras el primer frame no vuelve a abrir el HUD completo.
+ * - El rebuffering tras el primer fotograma muestra una píldora discreta sin reabrir el HUD completo.
+ * - Si el rebuffering dura NEXT_SOURCE_AFTER_MS (4.500 ms) y hay otra fuente, ofrece "Probar siguiente fuente".
  * - Pulsar Atrás cierra primero el selector de fuentes, después el HUD y por último sale del canal.
  * - Antes del primer frame, Atrás sale directamente para no atrapar al usuario.
  */
 object PlayerHudStateMachine {
     const val AUTO_HIDE_MS = 4_000L
+    const val NEXT_SOURCE_AFTER_MS = 4_500L
 
     fun shouldAutoHide(state: PlayerHudState): Boolean {
         return state.hudVisible && state.hasRenderedFirstFrame && !state.sourcePickerOpen
+    }
+
+    fun shouldShowRebufferPill(state: PlayerHudState): Boolean {
+        return state.isBuffering && state.hasRenderedFirstFrame
     }
 
     fun onFirstFrame(state: PlayerHudState): PlayerHudState {
         return state.copy(
             hasRenderedFirstFrame = true,
             isBuffering = false,
+            rebufferStartedAtMs = null,
+            showNextSourceAction = false,
             hudVisible = true,
             autoHideToken = state.autoHideToken + 1,
         )
     }
 
-    fun onBufferingChanged(state: PlayerHudState, buffering: Boolean): PlayerHudState {
-        return state.copy(isBuffering = buffering)
+    fun onBufferingChanged(
+        state: PlayerHudState,
+        buffering: Boolean,
+        nowMs: Long = 0L,
+    ): PlayerHudState {
+        if (!buffering) {
+            return state.copy(
+                isBuffering = false,
+                rebufferStartedAtMs = null,
+                showNextSourceAction = false,
+            )
+        }
+        val startedAt = if (state.hasRenderedFirstFrame) {
+            state.rebufferStartedAtMs ?: nowMs
+        } else {
+            null
+        }
+        return state.copy(
+            isBuffering = true,
+            rebufferStartedAtMs = startedAt,
+        )
+    }
+
+    fun onRebufferElapsed(
+        state: PlayerHudState,
+        nowMs: Long,
+        hasAlternativeSource: Boolean,
+    ): PlayerHudState {
+        if (!state.isBuffering || !state.hasRenderedFirstFrame || !hasAlternativeSource) {
+            return state.copy(showNextSourceAction = false)
+        }
+        val startedAt = state.rebufferStartedAtMs ?: return state
+        return if (nowMs - startedAt >= NEXT_SOURCE_AFTER_MS) {
+            state.copy(showNextSourceAction = true)
+        } else {
+            state
+        }
+    }
+
+    fun onStopOrExit(state: PlayerHudState): PlayerHudState {
+        return state.copy(
+            isBuffering = false,
+            rebufferStartedAtMs = null,
+            showNextSourceAction = false,
+        )
     }
 
     fun onDpadInteraction(state: PlayerHudState): PlayerHudState {
@@ -61,6 +114,8 @@ object PlayerHudStateMachine {
             hudVisible = true,
             hasRenderedFirstFrame = false,
             isBuffering = true,
+            rebufferStartedAtMs = null,
+            showNextSourceAction = false,
             autoHideToken = state.autoHideToken + 1,
         )
     }

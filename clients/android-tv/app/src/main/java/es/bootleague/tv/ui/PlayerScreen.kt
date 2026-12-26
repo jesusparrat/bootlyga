@@ -1,11 +1,12 @@
 package es.bootleague.tv.ui
 
+import android.os.SystemClock
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -108,6 +109,10 @@ fun PlayerScreen(
     val currentOnClose by rememberUpdatedState(onClose)
 
     val rootFocus = remember { FocusRequester() }
+    val hudPrimaryFocus = remember { FocusRequester() }
+    val sourcePickerFocus = remember { FocusRequester() }
+    val rebufferNextSourceFocus = remember { FocusRequester() }
+
     var statusMessage by remember { mutableStateOf("El motor está buscando pares.") }
     var telemetry by remember { mutableStateOf<SessionTelemetry?>(null) }
     var stablePolls by remember { mutableIntStateOf(0) }
@@ -117,6 +122,8 @@ fun PlayerScreen(
     var sessionReleasedOnStop by remember { mutableStateOf(false) }
     var startPlaybackJob by remember { mutableStateOf<Job?>(null) }
     var hudState by remember { mutableStateOf(PlayerHudState()) }
+
+    val hasAlternativeSource = active.sources.size > 1 && appViewModel.pickNextAlternativeSource(active) != null
 
     val httpFactory = remember(client) {
         DefaultHttpDataSource.Factory()
@@ -141,8 +148,9 @@ fun PlayerScreen(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 hudState = PlayerHudStateMachine.onBufferingChanged(
-                    hudState,
+                    state = hudState,
                     buffering = playbackState == Player.STATE_BUFFERING,
+                    nowMs = SystemClock.elapsedRealtime(),
                 )
             }
 
@@ -178,10 +186,46 @@ fun PlayerScreen(
         }
     }
 
-    // Si el HUD se oculta, el foco vuelve al contenedor del vídeo para seguir recibiendo el mando
-    LaunchedEffect(hudState.hudVisible) {
-        if (!hudState.hudVisible) {
-            runCatching { rootFocus.requestFocus() }
+    // Temporizador de 4,5 s para ofrecer "Probar siguiente fuente" en rebuffering prolongado.
+    // Se cancela al recuperar, cambiar de fuente, salir o entrar en ON_STOP.
+    LaunchedEffect(
+        hudState.isBuffering,
+        hudState.hasRenderedFirstFrame,
+        hudState.rebufferStartedAtMs,
+        active.source.id,
+        hasAlternativeSource,
+    ) {
+        val startedAt = hudState.rebufferStartedAtMs
+        if (hudState.isBuffering && hudState.hasRenderedFirstFrame && hasAlternativeSource && startedAt != null) {
+            delay(PlayerHudStateMachine.NEXT_SOURCE_AFTER_MS)
+            hudState = PlayerHudStateMachine.onRebufferElapsed(
+                state = hudState,
+                nowMs = SystemClock.elapsedRealtime(),
+                hasAlternativeSource = hasAlternativeSource,
+            )
+        }
+    }
+
+    // Gestión explícita del foco entre vídeo, HUD, selector de fuentes y botón de rebuffering
+    LaunchedEffect(
+        hudState.hudVisible,
+        hudState.sourcePickerOpen,
+        hudState.showNextSourceAction,
+        active.source.id,
+    ) {
+        when {
+            hudState.hudVisible && hudState.sourcePickerOpen -> {
+                runCatching { sourcePickerFocus.requestFocus() }
+            }
+            hudState.hudVisible -> {
+                runCatching { hudPrimaryFocus.requestFocus() }
+            }
+            hudState.showNextSourceAction && hasAlternativeSource -> {
+                runCatching { rebufferNextSourceFocus.requestFocus() }
+            }
+            else -> {
+                runCatching { rootFocus.requestFocus() }
+            }
         }
     }
 
@@ -210,11 +254,21 @@ fun PlayerScreen(
     }
 
     fun closePlayerCleanly() {
+        hudState = PlayerHudStateMachine.onStopOrExit(hudState)
         scope.launch {
             releaseSessionAsync()
             exoPlayer.stop()
             currentOnClose()
         }
+    }
+
+    fun tryNextSourceFromRebuffer() {
+        val playback = currentActive
+        appViewModel.playerRound.failedSourceIds.add(playback.source.id)
+        val next = appViewModel.pickNextAlternativeSource(playback) ?: return
+        statusMessage = "Cambiando a otra fuente del canal."
+        hudState = PlayerHudStateMachine.onSourcePicked(hudState)
+        currentOnSourceChanged(playback.copy(source = next))
     }
 
     suspend fun startPlayback(source: Source) {
@@ -305,6 +359,7 @@ fun PlayerScreen(
                     startPlaybackJob?.cancel()
                     startPlaybackJob = null
                     pollPaused = true
+                    hudState = PlayerHudStateMachine.onStopOrExit(hudState)
                     exoPlayer.pause()
                     exoPlayer.playWhenReady = false
                     releaseSessionFireAndForget()
@@ -343,6 +398,7 @@ fun PlayerScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            hudState = PlayerHudStateMachine.onStopOrExit(hudState)
             exoPlayer.stop()
             releaseSessionFireAndForget()
             exoPlayer.release()
@@ -359,6 +415,7 @@ fun PlayerScreen(
 
     val fadeDuration = if (reducedMotion) 0 else 180
     val telemetryLine = TelemetryFormat.format(telemetry)
+    val showRebufferPill = PlayerHudStateMachine.shouldShowRebufferPill(hudState)
 
     Box(
         modifier = Modifier
@@ -368,18 +425,25 @@ fun PlayerScreen(
             .focusable()
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key != Key.Back) {
-                    val isDpad = event.key == Key.DirectionCenter ||
+                    val isWakeKey = event.key == Key.DirectionCenter ||
                         event.key == Key.DirectionUp ||
                         event.key == Key.DirectionDown ||
                         event.key == Key.DirectionLeft ||
                         event.key == Key.DirectionRight ||
                         event.key == Key.Enter ||
-                        event.key == Key.Menu
-                    if (isDpad) {
+                        event.key == Key.Menu ||
+                        event.key == Key.Info
+                    if (isWakeKey) {
+                        // Si la píldora ofrece "Probar siguiente fuente" con el HUD oculto,
+                        // dejar pasar OK/Enter para activar el botón enfocado sin taparlo.
+                        val isSelectKey = event.key == Key.DirectionCenter || event.key == Key.Enter
+                        if (!hudState.hudVisible && hudState.showNextSourceAction && hasAlternativeSource && isSelectKey) {
+                            return@onPreviewKeyEvent false
+                        }
                         val wasHidden = !hudState.hudVisible
                         hudState = PlayerHudStateMachine.onDpadInteraction(hudState)
                         // Si el HUD estaba oculto, consumir la pulsación para solo mostrarlo
-                        // sin disparar accidentalmente el botón "Salir".
+                        // sin disparar accidentalmente ningún botón del HUD.
                         return@onPreviewKeyEvent wasHidden
                     }
                 }
@@ -400,9 +464,9 @@ fun PlayerScreen(
             },
         )
 
-        // Indicador discreto de rebuffering en esquina (sin cortina ni pop-up bloqueante)
+        // Píldora discreta de rebuffering (mantiene último fotograma, visible con o sin HUD)
         AnimatedVisibility(
-            visible = hudState.isBuffering && hudState.hasRenderedFirstFrame && !hudState.hudVisible,
+            visible = showRebufferPill,
             enter = fadeIn(animationSpec = tween(fadeDuration)),
             exit = fadeOut(animationSpec = tween(fadeDuration)),
             modifier = Modifier
@@ -412,11 +476,11 @@ fun PlayerScreen(
             Row(
                 modifier = Modifier
                     .clip(TvShape)
-                    .background(palette.surface.copy(alpha = 0.9f))
+                    .background(palette.surface.copy(alpha = 0.92f))
                     .border(1.dp, palette.lineStrong, TvShape)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 BootLeagueMark(
                     palette = palette,
@@ -426,10 +490,18 @@ fun PlayerScreen(
                     tallBarHeight = 14.dp,
                 )
                 Text(
-                    text = "Reconectando…",
+                    text = "Esperando buffer...",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.ink,
                 )
+                if (hudState.showNextSourceAction && hasAlternativeSource) {
+                    TvButton(
+                        text = "Probar siguiente fuente",
+                        variant = TvButtonVariant.Primary,
+                        onClick = { tryNextSourceFromRebuffer() },
+                        modifier = Modifier.focusRequester(rebufferNextSourceFocus),
+                    )
+                }
             }
         }
 
@@ -462,10 +534,15 @@ fun PlayerScreen(
                             color = palette.ink2,
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        active.sources.forEach { source ->
+                        active.sources.forEachIndexed { index, source ->
                             val isSelected = source.id == active.source.id
                             val health = SourceHealthLabel.format(source.health)
                             val labelBase = source.label ?: source.quality ?: "Alt"
+                            val chipModifier = if (isSelected || (index == 0 && active.sources.none { it.id == active.source.id })) {
+                                Modifier.focusRequester(sourcePickerFocus)
+                            } else {
+                                Modifier
+                            }
                             TvChip(
                                 text = "$labelBase · ${health.label}",
                                 selected = isSelected,
@@ -475,6 +552,7 @@ fun PlayerScreen(
                                     hudState = PlayerHudStateMachine.onSourcePicked(hudState)
                                     onSourceChanged(active.copy(source = source))
                                 },
+                                modifier = chipModifier,
                             )
                         }
                     }
@@ -563,12 +641,18 @@ fun PlayerScreen(
                                 onClick = {
                                     hudState = PlayerHudStateMachine.onToggleSourcePicker(hudState)
                                 },
+                                modifier = Modifier.focusRequester(hudPrimaryFocus),
                             )
                         }
                         TvButton(
                             text = if (hudState.hasRenderedFirstFrame) "Salir" else "Cancelar",
                             variant = TvButtonVariant.Secondary,
                             onClick = { closePlayerCleanly() },
+                            modifier = if (active.sources.size <= 1) {
+                                Modifier.focusRequester(hudPrimaryFocus)
+                            } else {
+                                Modifier
+                            },
                         )
                     }
                 }
