@@ -16,10 +16,17 @@ class ConnectionPreferences(context: Context) {
             .apply()
     }
 
+    fun clear() {
+        prefs.edit()
+            .remove(KEY_URL)
+            .remove(KEY_TOKEN)
+            .apply()
+    }
+
     fun isConfigured(): Boolean = readGatewayUrl().isNotBlank() && readToken().isNotBlank()
 
     companion object {
-        private const val NAME = "bootleague_connection"
+        const val NAME = "bootleague_connection"
         private const val KEY_URL = "gateway_url"
         private const val KEY_TOKEN = "bearer_token"
     }

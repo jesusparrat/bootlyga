@@ -33,9 +33,11 @@ class MainActivity : ComponentActivity() {
                 val connection by viewModel.connection.collectAsState()
                 val home by viewModel.home.collectAsState()
                 val playback by viewModel.playback.collectAsState()
+                val lastHomeFocusTarget by viewModel.lastHomeFocusTarget.collectAsState()
                 val updateState by updateViewModel.state.collectAsState()
                 val updateDownloadInProgress by updateViewModel.downloadInProgress.collectAsState()
                 val client = viewModel.clientOrNull()
+                val isConfigured = viewModel.hasSavedConnection()
 
                 Box(
                     modifier = Modifier
@@ -45,6 +47,9 @@ class MainActivity : ComponentActivity() {
                     when (screen) {
                         AppScreen.Settings -> SettingsScreen(
                             ui = connection,
+                            isConfigured = isConfigured,
+                            channelCount = viewModel.catalogChannelCount(),
+                            sourceCount = viewModel.catalogSourceCount(),
                             palette = palette,
                             updateState = updateState,
                             onSelectPalette = viewModel::selectPalette,
@@ -55,7 +60,8 @@ class MainActivity : ComponentActivity() {
                             onTest = viewModel::testConnection,
                             onSave = viewModel::saveConnection,
                             onRedeemPairingAndSave = viewModel::redeemPairingAndSave,
-                            onBack = if (viewModel.hasSavedConnection()) viewModel::backFromSettings else null,
+                            onUnlink = viewModel::unlinkDevice,
+                            onBack = if (isConfigured) viewModel::backFromSettings else null,
                             onCheckUpdate = updateViewModel::checkForUpdate,
                             onDownloadUpdate = updateViewModel::downloadUpdate,
                             onCancelDownload = updateViewModel::cancelDownload,
@@ -81,10 +87,11 @@ class MainActivity : ComponentActivity() {
                             groups = viewModel.groups(),
                             groupCounts = viewModel.groupCounts(),
                             channels = viewModel.channelsForHome(),
+                            lastFocusTarget = lastHomeFocusTarget,
                             onTab = viewModel::selectHomeTab,
                             onGroup = viewModel::selectGroup,
                             onPlayChannel = { viewModel.playChannel(it) },
-                            onPlayEventChannel = { _, channel -> viewModel.playChannel(channel) },
+                            onPlayEventChannel = viewModel::playEventChannel,
                             onOpenSettings = viewModel::openSettings,
                             matchedChannels = viewModel::matchedChannels,
                             onReload = viewModel::reloadHome,

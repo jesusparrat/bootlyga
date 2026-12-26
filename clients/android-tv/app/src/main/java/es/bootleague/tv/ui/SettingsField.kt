@@ -50,6 +50,30 @@ import es.bootleague.tv.ui.components.TvFocusOffset
 import es.bootleague.tv.ui.components.TvShape
 import es.bootleague.tv.ui.theme.BootLeagueThemeTokens
 
+data class SettingsFieldState(
+    val focused: Boolean = false,
+    val editing: Boolean = false,
+)
+
+/**
+ * Máquina de estados pura para campos seguros en TV:
+ * recibir foco con el D-pad nunca entra en edición; solo OK/Enter entra en edición
+ * y Back/Done salen devolviendo el foco a la fila.
+ */
+object SettingsFieldStateMachine {
+    fun onFocusChanged(state: SettingsFieldState, focused: Boolean): SettingsFieldState {
+        return state.copy(focused = focused)
+    }
+
+    fun onConfirm(state: SettingsFieldState): SettingsFieldState {
+        return state.copy(editing = true)
+    }
+
+    fun onExitEdit(state: SettingsFieldState): SettingsFieldState {
+        return state.copy(editing = false)
+    }
+}
+
 /**
  * Campo de texto seguro para mando de Android TV / Fire TV.
  * Pasar por encima con el D-pad NO abre el teclado en pantalla.
@@ -71,18 +95,17 @@ fun SettingsField(
     val containerFocus = remember { FocusRequester() }
     val inputFocus = remember { FocusRequester() }
 
-    var editing by remember { mutableStateOf(false) }
-    var containerFocused by remember { mutableStateOf(false) }
+    var fieldState by remember { mutableStateOf(SettingsFieldState()) }
     var restoreFocusOnExit by remember { mutableStateOf(false) }
 
     fun exitEditing() {
         keyboardController?.hide()
-        editing = false
+        fieldState = SettingsFieldStateMachine.onExitEdit(fieldState)
         restoreFocusOnExit = true
     }
 
-    LaunchedEffect(editing) {
-        if (editing) {
+    LaunchedEffect(fieldState.editing) {
+        if (fieldState.editing) {
             runCatching { inputFocus.requestFocus() }
             keyboardController?.show()
         } else if (restoreFocusOnExit) {
@@ -91,7 +114,7 @@ fun SettingsField(
         }
     }
 
-    BackHandler(enabled = editing) {
+    BackHandler(enabled = fieldState.editing) {
         exitEditing()
     }
 
@@ -111,12 +134,12 @@ fun SettingsField(
         )
 
         val focusRingColor = when {
-            editing -> palette.secondary
-            containerFocused -> palette.primary
+            fieldState.editing -> palette.secondary
+            fieldState.focused -> palette.primary
             else -> Color.Transparent
         }
         val innerBorderColor = when {
-            editing -> palette.primary
+            fieldState.editing -> palette.primary
             else -> palette.lineStrong
         }
 
@@ -130,7 +153,7 @@ fun SettingsField(
                 )
                 .padding(TvFocusOffset),
         ) {
-            if (editing) {
+            if (fieldState.editing) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -178,14 +201,16 @@ fun SettingsField(
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(containerFocus)
-                        .onFocusChanged { containerFocused = it.isFocused }
+                        .onFocusChanged {
+                            fieldState = SettingsFieldStateMachine.onFocusChanged(fieldState, it.isFocused)
+                        }
                         .onKeyEvent { event ->
                             if (event.type == KeyEventType.KeyUp &&
                                 (event.key == Key.DirectionCenter ||
                                     event.key == Key.Enter ||
                                     event.key == Key.NumPadEnter)
                             ) {
-                                editing = true
+                                fieldState = SettingsFieldStateMachine.onConfirm(fieldState)
                                 true
                             } else {
                                 false
@@ -196,7 +221,7 @@ fun SettingsField(
                             role = Role.Button,
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = { editing = true },
+                            onClick = { fieldState = SettingsFieldStateMachine.onConfirm(fieldState) },
                         )
                         .clip(TvShape)
                         .background(palette.surface)
@@ -213,7 +238,7 @@ fun SettingsField(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (containerFocused) {
+                    if (fieldState.focused) {
                         Text(
                             text = "OK para editar",
                             style = MaterialTheme.typography.bodySmall,

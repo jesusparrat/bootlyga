@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -28,12 +29,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import es.bootleague.tv.AppViewModel
+import es.bootleague.tv.HomeFocusResolver
+import es.bootleague.tv.HomeFocusTarget
 import es.bootleague.tv.HomeTab
 import es.bootleague.tv.HomeUi
 import es.bootleague.tv.domain.AgendaEvent
@@ -62,6 +67,7 @@ fun HomeScreen(
     groups: List<String>,
     groupCounts: Map<String, Int>,
     channels: List<AppViewModel.ChannelRow>,
+    lastFocusTarget: HomeFocusTarget?,
     onTab: (HomeTab) -> Unit,
     onGroup: (String) -> Unit,
     onPlayChannel: (Channel) -> Unit,
@@ -71,6 +77,13 @@ fun HomeScreen(
     onReload: () -> Unit,
 ) {
     val palette = BootLeagueThemeTokens.palette
+    val errorRetryFocus = remember { FocusRequester() }
+
+    LaunchedEffect(ui.error) {
+        if (ui.error != null) {
+            runCatching { errorRetryFocus.requestFocus() }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -175,6 +188,7 @@ fun HomeScreen(
                             text = "Reintentar",
                             variant = TvButtonVariant.Primary,
                             onClick = onReload,
+                            modifier = Modifier.focusRequester(errorRetryFocus),
                         )
                         TvButton(
                             text = "Ajustes",
@@ -187,6 +201,7 @@ fun HomeScreen(
             ui.selectedTab == HomeTab.Agenda -> {
                 AgendaTab(
                     events = ui.events,
+                    lastFocusTarget = lastFocusTarget,
                     matchedChannels = matchedChannels,
                     onPlayEventChannel = onPlayEventChannel,
                 )
@@ -198,6 +213,7 @@ fun HomeScreen(
                     groupCounts = groupCounts,
                     selectedGroup = ui.selectedGroup,
                     channels = channels,
+                    lastFocusTarget = lastFocusTarget,
                     onGroup = onGroup,
                     onPlayChannel = onPlayChannel,
                 )
@@ -214,17 +230,34 @@ private fun ChannelsTab(
     groupCounts: Map<String, Int>,
     selectedGroup: String,
     channels: List<AppViewModel.ChannelRow>,
+    lastFocusTarget: HomeFocusTarget?,
     onGroup: (String) -> Unit,
     onPlayChannel: (Channel) -> Unit,
 ) {
     val palette = BootLeagueThemeTokens.palette
     val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
+    val targetChannelFocus = remember { FocusRequester() }
+    val targetChannelId = remember(channels, lastFocusTarget) {
+        HomeFocusResolver.resolveChannelId(channels, lastFocusTarget)
+    }
 
     LaunchedEffect(selectedGroup, groups) {
         val selectedIndex = groups.indexOf(selectedGroup)
         if (selectedIndex >= 0) {
             listState.animateScrollToItem(selectedIndex)
+        }
+    }
+
+    // Foco inicial en la primera tarjeta de canal o restauración al canal de origen al volver
+    LaunchedEffect(targetChannelId, channels.size) {
+        if (targetChannelId != null) {
+            val targetIndex = channels.indexOfFirst { it.channel.id == targetChannelId }
+            if (targetIndex >= 0) {
+                gridState.scrollToItem(targetIndex)
+                runCatching { targetChannelFocus.requestFocus() }
+            }
         }
     }
 
@@ -279,6 +312,7 @@ private fun ChannelsTab(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 340.dp),
+                state = gridState,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(top = 18.dp),
@@ -288,9 +322,16 @@ private fun ChannelsTab(
             ) {
                 items(channels, key = { it.channel.id }) { row ->
                     val aggregatedHealth = SourceHealthLabel.aggregateChannelHealth(row.sources)
+                    val cardModifier = if (row.channel.id == targetChannelId) {
+                        Modifier
+                            .fillMaxWidth()
+                            .focusRequester(targetChannelFocus)
+                    } else {
+                        Modifier.fillMaxWidth()
+                    }
                     TvCard(
                         onClick = { onPlayChannel(row.channel) },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = cardModifier,
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -400,6 +441,7 @@ private fun SignalBarIndicator(health: SourceHealth) {
 @Composable
 private fun AgendaTab(
     events: List<AgendaEvent>,
+    lastFocusTarget: HomeFocusTarget?,
     matchedChannels: (AgendaEvent) -> List<Channel>,
     onPlayEventChannel: (AgendaEvent, Channel) -> Unit,
 ) {
@@ -426,8 +468,36 @@ private fun AgendaTab(
     }
 
     val grouped = remember(events) { MadridServiceDay.groupEvents(events) }
+    val agendaListState = rememberLazyListState()
+    val targetAgendaFocus = remember { FocusRequester() }
+    val targetActionKey = remember(grouped, lastFocusTarget) {
+        HomeFocusResolver.resolveAgendaActionKey(grouped, matchedChannels, lastFocusTarget)
+    }
+
+    LaunchedEffect(targetActionKey, grouped.size) {
+        if (targetActionKey != null) {
+            var flatIndex = 0
+            var foundIndex = -1
+            for (group in grouped) {
+                flatIndex += 1 // header
+                for (item in group.items) {
+                    if (item.event.id == targetActionKey.first) {
+                        foundIndex = flatIndex
+                        break
+                    }
+                    flatIndex += 1
+                }
+                if (foundIndex >= 0) break
+            }
+            if (foundIndex >= 0) {
+                agendaListState.scrollToItem(foundIndex)
+                runCatching { targetAgendaFocus.requestFocus() }
+            }
+        }
+    }
 
     LazyColumn(
+        state = agendaListState,
         modifier = Modifier
             .fillMaxSize()
             .padding(top = 20.dp),
@@ -526,10 +596,17 @@ private fun AgendaTab(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 matches.take(3).forEach { channel ->
+                                    val isTarget = targetActionKey?.first == event.id &&
+                                        targetActionKey.second == channel.id
                                     TvButton(
                                         text = "Ver ahora · ${channel.name}",
                                         variant = TvButtonVariant.Primary,
                                         onClick = { onPlayEventChannel(event, channel) },
+                                        modifier = if (isTarget) {
+                                            Modifier.focusRequester(targetAgendaFocus)
+                                        } else {
+                                            Modifier
+                                        },
                                     )
                                 }
                             }
