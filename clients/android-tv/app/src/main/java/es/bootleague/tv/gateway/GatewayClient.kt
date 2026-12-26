@@ -17,6 +17,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -82,6 +84,24 @@ class GatewayClient(
     }
 
     fun resolveManifestUrl(manifestPath: String): String = GatewayUrl.resolve(baseUrl, manifestPath)
+
+    fun logoProxyUrl(logoUrl: String): String {
+        val encoded = URLEncoder.encode(logoUrl.trim(), StandardCharsets.UTF_8.name())
+            .replace("+", "%20")
+        return GatewayUrl.resolve(baseUrl, "/v1/logo?url=$encoded")
+    }
+
+    suspend fun fetchLogoBytes(logoUrl: String): ByteArray? {
+        val trimmed = logoUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val request = Request.Builder()
+            .url(logoProxyUrl(trimmed))
+            .header("Authorization", authorizationHeader())
+            .header("Accept", "image/*")
+            .get()
+            .build()
+        return executeCancellableBytes(request)
+    }
 
     private suspend inline fun <reified T> get(
         path: String,
@@ -154,6 +174,57 @@ class GatewayClient(
             )
         }
 
+    private suspend fun executeCancellableBytes(request: Request): ByteArray? =
+        suspendCancellableCoroutine { continuation ->
+            val call = http.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (continuation.isCancelled) return
+                        continuation.resume(null)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        response.use {
+                            if (!it.isSuccessful) {
+                                if (!continuation.isCancelled) continuation.resume(null)
+                                return
+                            }
+                            val body = it.body
+                            if (body == null) {
+                                if (!continuation.isCancelled) continuation.resume(null)
+                                return
+                            }
+                            val contentLength = body.contentLength()
+                            if (contentLength > MAX_LOGO_BYTES) {
+                                if (!continuation.isCancelled) continuation.resume(null)
+                                return
+                            }
+                            val bytes = runCatching {
+                                body.byteStream().use { input ->
+                                    val buffer = java.io.ByteArrayOutputStream()
+                                    val chunk = ByteArray(8192)
+                                    var total = 0
+                                    while (true) {
+                                        val read = input.read(chunk)
+                                        if (read == -1) break
+                                        total += read
+                                        if (total > MAX_LOGO_BYTES) return@runCatching null
+                                        buffer.write(chunk, 0, read)
+                                    }
+                                    buffer.toByteArray()
+                                }
+                            }.getOrNull()
+                            if (!continuation.isCancelled) {
+                                continuation.resume(bytes?.takeIf { data -> data.isNotEmpty() })
+                            }
+                        }
+                    }
+                },
+            )
+        }
+
     private fun <T> decode(text: String, serializer: kotlinx.serialization.KSerializer<T>): T {
         if (text.isBlank()) throw GatewayException("Respuesta vacía del gateway.")
         return try {
@@ -164,6 +235,7 @@ class GatewayClient(
     }
 
     companion object {
+        private const val MAX_LOGO_BYTES = 2 * 1024 * 1024
         private val JSON = "application/json; charset=utf-8".toMediaType()
         private val PAIRING_CODE_PATTERN = Regex("^\\d{6}$")
 

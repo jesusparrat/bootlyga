@@ -1,0 +1,158 @@
+package es.bootleague.tv.playback
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlayerHudStateMachineTest {
+    @Test
+    fun initialConnectingStateDoesNotAutoHideAndExitsOnBack() {
+        val state = PlayerHudState()
+        assertTrue(state.hudVisible)
+        assertFalse(state.hasRenderedFirstFrame)
+        assertFalse(PlayerHudStateMachine.shouldAutoHide(state))
+        assertFalse(PlayerHudStateMachine.shouldShowRebufferPill(state))
+
+        val afterTimeout = PlayerHudStateMachine.onAutoHideTimeout(state)
+        assertTrue(afterTimeout.hudVisible)
+
+        val (_, action) = PlayerHudStateMachine.onBackPressed(state)
+        assertEquals(PlayerBackAction.ExitPlayer, action)
+    }
+
+    @Test
+    fun autoHidesAfterFirstFrameOnTimeout() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        assertTrue(playing.hasRenderedFirstFrame)
+        assertFalse(playing.isBuffering)
+        assertTrue(playing.hudVisible)
+        assertTrue(PlayerHudStateMachine.shouldAutoHide(playing))
+
+        val hidden = PlayerHudStateMachine.onAutoHideTimeout(playing)
+        assertFalse(hidden.hudVisible)
+    }
+
+    @Test
+    fun rebufferingAfterFirstFrameShowsPillWithoutReopeningHiddenHud() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        val hidden = PlayerHudStateMachine.onAutoHideTimeout(playing)
+        assertFalse(hidden.hudVisible)
+
+        val rebuffering = PlayerHudStateMachine.onBufferingChanged(hidden, buffering = true, nowMs = 1_000L)
+        assertTrue(rebuffering.isBuffering)
+        assertFalse(rebuffering.hudVisible)
+        assertTrue(PlayerHudStateMachine.shouldShowRebufferPill(rebuffering))
+        assertEquals(1_000L, rebuffering.rebufferStartedAtMs)
+
+        // También visible si el HUD ya estaba abierto
+        val rebufferingWithHud = PlayerHudStateMachine.onBufferingChanged(playing, buffering = true, nowMs = 2_000L)
+        assertTrue(rebufferingWithHud.hudVisible)
+        assertTrue(PlayerHudStateMachine.shouldShowRebufferPill(rebufferingWithHud))
+    }
+
+    @Test
+    fun nextSourceActionAppearsOnlyAtOrAfter4500MsWhenAlternativeExists() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        val hidden = PlayerHudStateMachine.onAutoHideTimeout(playing)
+        val buffering = PlayerHudStateMachine.onBufferingChanged(hidden, buffering = true, nowMs = 10_000L)
+
+        // Antes de 4.500 ms no aparece
+        val at4499 = PlayerHudStateMachine.onRebufferElapsed(
+            buffering,
+            nowMs = 10_000L + PlayerHudStateMachine.NEXT_SOURCE_AFTER_MS - 1L,
+            hasAlternativeSource = true,
+        )
+        assertFalse(at4499.showNextSourceAction)
+
+        // A los 4.500 ms sí aparece si hay alternativa
+        val at4500 = PlayerHudStateMachine.onRebufferElapsed(
+            buffering,
+            nowMs = 10_000L + PlayerHudStateMachine.NEXT_SOURCE_AFTER_MS,
+            hasAlternativeSource = true,
+        )
+        assertTrue(at4500.showNextSourceAction)
+
+        // Si solo hay una fuente, nunca aparece
+        val singleSource = PlayerHudStateMachine.onRebufferElapsed(
+            buffering,
+            nowMs = 10_000L + PlayerHudStateMachine.NEXT_SOURCE_AFTER_MS + 2_000L,
+            hasAlternativeSource = false,
+        )
+        assertFalse(singleSource.showNextSourceAction)
+    }
+
+    @Test
+    fun rebufferNextSourceIsCancelledOnRecoveryStopAndFailoverSourcePick() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        val buffering = PlayerHudStateMachine.onBufferingChanged(playing, buffering = true, nowMs = 1_000L)
+        val stalled = PlayerHudStateMachine.onRebufferElapsed(
+            buffering,
+            nowMs = 1_000L + PlayerHudStateMachine.NEXT_SOURCE_AFTER_MS,
+            hasAlternativeSource = true,
+        )
+        assertTrue(stalled.showNextSourceAction)
+
+        // Al recuperar la reproducción se cancela
+        val recovered = PlayerHudStateMachine.onBufferingChanged(stalled, buffering = false, nowMs = 6_000L)
+        assertFalse(recovered.isBuffering)
+        assertNull(recovered.rebufferStartedAtMs)
+        assertFalse(recovered.showNextSourceAction)
+
+        // En ON_STOP / salida también se limpia
+        val stopped = PlayerHudStateMachine.onStopOrExit(stalled)
+        assertFalse(stopped.isBuffering)
+        assertNull(stopped.rebufferStartedAtMs)
+        assertFalse(stopped.showNextSourceAction)
+
+        // En failover automático / cambio de fuente se reinicia hasRenderedFirstFrame y el estado de rebuffering
+        val afterFailover = PlayerHudStateMachine.onSourcePicked(stalled)
+        assertFalse(afterFailover.hasRenderedFirstFrame)
+        assertNull(afterFailover.rebufferStartedAtMs)
+        assertFalse(afterFailover.showNextSourceAction)
+        assertTrue(afterFailover.hudVisible)
+        assertTrue(afterFailover.isBuffering)
+    }
+
+    @Test
+    fun dpadInteractionShowsHudAndResetsTimerToken() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        val hidden = PlayerHudStateMachine.onAutoHideTimeout(playing)
+        assertFalse(hidden.hudVisible)
+
+        val woken = PlayerHudStateMachine.onDpadInteraction(hidden)
+        assertTrue(woken.hudVisible)
+        assertEquals(hidden.autoHideToken + 1, woken.autoHideToken)
+    }
+
+    @Test
+    fun sourcePickerPausesAutoHide() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        val pickerOpen = PlayerHudStateMachine.onToggleSourcePicker(playing)
+        assertTrue(pickerOpen.sourcePickerOpen)
+        assertFalse(PlayerHudStateMachine.shouldAutoHide(pickerOpen))
+
+        val afterTimeout = PlayerHudStateMachine.onAutoHideTimeout(pickerOpen)
+        assertTrue(afterTimeout.hudVisible)
+        assertTrue(afterTimeout.sourcePickerOpen)
+    }
+
+    @Test
+    fun backStateMachineClosesSourcePickerThenHudThenExits() {
+        val playing = PlayerHudStateMachine.onFirstFrame(PlayerHudState())
+        val pickerOpen = PlayerHudStateMachine.onToggleSourcePicker(playing)
+
+        val (afterFirstBack, firstAction) = PlayerHudStateMachine.onBackPressed(pickerOpen)
+        assertEquals(PlayerBackAction.Consume, firstAction)
+        assertFalse(afterFirstBack.sourcePickerOpen)
+        assertTrue(afterFirstBack.hudVisible)
+
+        val (afterSecondBack, secondAction) = PlayerHudStateMachine.onBackPressed(afterFirstBack)
+        assertEquals(PlayerBackAction.Consume, secondAction)
+        assertFalse(afterSecondBack.hudVisible)
+
+        val (_, thirdAction) = PlayerHudStateMachine.onBackPressed(afterSecondBack)
+        assertEquals(PlayerBackAction.ExitPlayer, thirdAction)
+    }
+}

@@ -9,6 +9,7 @@ import es.bootleague.tv.domain.Catalog
 import es.bootleague.tv.domain.Channel
 import es.bootleague.tv.domain.EventMatching
 import es.bootleague.tv.domain.FailoverCoordinator
+import es.bootleague.tv.domain.ServiceDayGroup
 import es.bootleague.tv.domain.Source
 import es.bootleague.tv.domain.SourceOrdering
 import es.bootleague.tv.connection.ConnectionInput
@@ -17,6 +18,9 @@ import es.bootleague.tv.gateway.GatewayClient
 import es.bootleague.tv.gateway.GatewayException
 import es.bootleague.tv.gateway.GatewayUrl
 import es.bootleague.tv.prefs.ConnectionPreferences
+import es.bootleague.tv.prefs.UiPreferences
+import es.bootleague.tv.ui.components.ChannelLogoCache
+import es.bootleague.tv.ui.theme.BootLeaguePalette
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,8 +69,58 @@ data class ActivePlayback(
     val sources: List<Source>,
 )
 
+sealed interface HomeFocusTarget {
+    data class ChannelCard(val channelId: String) : HomeFocusTarget
+    data class AgendaEventChannel(val eventId: String, val channelId: String) : HomeFocusTarget
+}
+
+object HomeFocusResolver {
+    fun resolveChannelId(
+        channels: List<AppViewModel.ChannelRow>,
+        target: HomeFocusTarget?,
+    ): String? {
+        if (channels.isEmpty()) return null
+        if (target is HomeFocusTarget.ChannelCard) {
+            if (channels.any { it.channel.id == target.channelId }) {
+                return target.channelId
+            }
+        }
+        return channels.first().channel.id
+    }
+
+    fun resolveAgendaActionKey(
+        groups: List<ServiceDayGroup>,
+        matchedChannels: (AgendaEvent) -> List<Channel>,
+        target: HomeFocusTarget?,
+    ): Pair<String, String>? {
+        val allEvents = groups.flatMap { it.items }.map { it.event }
+        if (allEvents.isEmpty()) return null
+        if (target is HomeFocusTarget.AgendaEventChannel) {
+            val event = allEvents.firstOrNull { it.id == target.eventId }
+            if (event != null) {
+                val matched = matchedChannels(event).take(3)
+                if (matched.any { it.id == target.channelId }) {
+                    return target.eventId to target.channelId
+                }
+                matched.firstOrNull()?.let { return event.id to it.id }
+            }
+        }
+        for (event in allEvents) {
+            val firstChannel = matchedChannels(event).firstOrNull()
+            if (firstChannel != null) {
+                return event.id to firstChannel.id
+            }
+        }
+        return null
+    }
+}
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = ConnectionPreferences(application)
+    private val uiPrefs = UiPreferences(application)
+
+    private val _palette = MutableStateFlow(uiPrefs.readPalette())
+    val palette: StateFlow<BootLeaguePalette> = _palette.asStateFlow()
 
     private val _screen = MutableStateFlow(
         if (prefs.isConfigured()) AppScreen.Home else AppScreen.Settings,
@@ -92,6 +146,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _playback = MutableStateFlow<ActivePlayback?>(null)
     val playback: StateFlow<ActivePlayback?> = _playback.asStateFlow()
 
+    private val _lastHomeFocusTarget = MutableStateFlow<HomeFocusTarget?>(null)
+    val lastHomeFocusTarget: StateFlow<HomeFocusTarget?> = _lastHomeFocusTarget.asStateFlow()
+
     private var client: GatewayClient? = null
 
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -114,6 +171,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectPalette(palette: BootLeaguePalette) {
+        uiPrefs.savePalette(palette)
+        _palette.value = palette
+    }
+
     fun openSettings() {
         _screen.value = AppScreen.Settings
     }
@@ -129,6 +191,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun hasSavedConnection(): Boolean = prefs.isConfigured()
+
+    fun unlinkDevice() {
+        prefs.clear()
+        client = null
+        ChannelLogoCache.clear()
+        _playback.value = null
+        _lastHomeFocusTarget.value = null
+        _home.value = HomeUi()
+        _playerRound = PlaybackRound()
+        _connection.value = ConnectionUi(
+            gatewayUrl = "",
+            token = "",
+            pairingCode = "",
+            authMode = ConnectionAuthMode.Pairing,
+            status = null,
+            busy = false,
+        )
+        _screen.value = AppScreen.Settings
+    }
 
     fun updateGatewayUrl(value: String) {
         _connection.value = _connection.value.copy(gatewayUrl = value, status = null)
@@ -391,6 +472,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playChannel(channel: Channel, manualSourceId: String? = null, manual: Boolean = false) {
+        _lastHomeFocusTarget.value = HomeFocusTarget.ChannelCard(channel.id)
+        startChannelPlayback(channel, manualSourceId, manual)
+    }
+
+    fun playEventChannel(event: AgendaEvent, channel: Channel) {
+        _lastHomeFocusTarget.value = HomeFocusTarget.AgendaEventChannel(event.id, channel.id)
+        startChannelPlayback(channel)
+    }
+
+    private fun startChannelPlayback(
+        channel: Channel,
+        manualSourceId: String? = null,
+        manual: Boolean = false,
+    ) {
         val catalog = _home.value.catalog ?: return
         val sources = SourceOrdering.sourcesForChannel(catalog.sources, channel.id)
         val source = sources.firstOrNull { it.id == manualSourceId } ?: sources.firstOrNull() ?: return
@@ -406,6 +501,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _playerRound = PlaybackRound()
     }
 
+    fun catalogChannelCount(): Int = _home.value.catalog?.channels?.size ?: 0
+
+    fun catalogSourceCount(): Int = _home.value.catalog?.sources?.size ?: 0
+
     fun channelsForHome(): List<ChannelRow> {
         val catalog = _home.value.catalog ?: return emptyList()
         val group = _home.value.selectedGroup
@@ -420,6 +519,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun groups(): List<String> {
         val catalog = _home.value.catalog ?: return listOf("Todos")
         return listOf("Todos") + catalog.channels.map { it.group }.distinct().sorted()
+    }
+
+    fun groupCounts(): Map<String, Int> {
+        val catalog = _home.value.catalog ?: return mapOf("Todos" to 0)
+        val playable = catalog.channels.filter { channel ->
+            SourceOrdering.sourcesForChannel(catalog.sources, channel.id).isNotEmpty()
+        }
+        val counts = linkedMapOf("Todos" to playable.size)
+        playable.groupingBy { it.group }.eachCount().forEach { (group, count) ->
+            counts[group] = count
+        }
+        return counts
     }
 
     fun matchedChannels(event: AgendaEvent): List<Channel> {
@@ -517,6 +628,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 manualSourcePick = _playerRound.manualSourcePick,
             ),
         )
+    }
+
+    /**
+     * Elige la siguiente fuente disponible para "Probar siguiente fuente" durante un corte.
+     * Prioriza la lógica de failover sin imponer selección manual.
+     */
+    fun pickNextAlternativeSource(active: ActivePlayback): Source? {
+        if (active.sources.size <= 1) return null
+        pickFailover(active)?.let { return it }
+        val ordered = SourceOrdering.sortSourcesForPlayback(active.sources, _playerRound.failedSourceIds)
+        return ordered.firstOrNull { it.id != active.source.id }
     }
 
     fun markAttempt(sourceId: String) {

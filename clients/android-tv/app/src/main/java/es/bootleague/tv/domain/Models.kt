@@ -18,6 +18,7 @@ data class Channel(
     val group: String,
     val broadcaster: String? = null,
     val sports: List<String> = emptyList(),
+    val logoUrl: String? = null,
 )
 
 @Serializable
