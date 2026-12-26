@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -24,6 +23,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,10 +39,13 @@ import es.bootleague.tv.HomeUi
 import es.bootleague.tv.domain.AgendaEvent
 import es.bootleague.tv.domain.Channel
 import es.bootleague.tv.domain.EventAgendaFormat
-import es.bootleague.tv.domain.HealthTier
-import es.bootleague.tv.domain.SourceHealthBadge
+import es.bootleague.tv.domain.MadridServiceDay
+import es.bootleague.tv.domain.SignalSegment
+import es.bootleague.tv.domain.SourceHealth
 import es.bootleague.tv.domain.SourceHealthLabel
+import es.bootleague.tv.gateway.GatewayClient
 import es.bootleague.tv.ui.components.BootLeagueMark
+import es.bootleague.tv.ui.components.ChannelLogo
 import es.bootleague.tv.ui.components.TvButton
 import es.bootleague.tv.ui.components.TvButtonVariant
 import es.bootleague.tv.ui.components.TvCard
@@ -55,7 +58,9 @@ import kotlinx.coroutines.launch
 @Composable
 fun HomeScreen(
     ui: HomeUi,
+    client: GatewayClient?,
     groups: List<String>,
+    groupCounts: Map<String, Int>,
     channels: List<AppViewModel.ChannelRow>,
     onTab: (HomeTab) -> Unit,
     onGroup: (String) -> Unit,
@@ -188,7 +193,9 @@ fun HomeScreen(
             }
             else -> {
                 ChannelsTab(
+                    client = client,
                     groups = groups,
+                    groupCounts = groupCounts,
                     selectedGroup = ui.selectedGroup,
                     channels = channels,
                     onGroup = onGroup,
@@ -202,7 +209,9 @@ fun HomeScreen(
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun ChannelsTab(
+    client: GatewayClient?,
     groups: List<String>,
+    groupCounts: Map<String, Int>,
     selectedGroup: String,
     channels: List<AppViewModel.ChannelRow>,
     onGroup: (String) -> Unit,
@@ -232,8 +241,10 @@ private fun ChannelsTab(
         ) {
             itemsIndexed(groups, key = { _, group -> group }) { index, group ->
                 val selected = group == selectedGroup
+                val count = groupCounts[group]
+                val chipLabel = if (count != null) "$group ($count)" else group
                 TvChip(
-                    text = group,
+                    text = chipLabel,
                     selected = selected,
                     onClick = { onGroup(group) },
                     onFocusChanged = { isFocused ->
@@ -267,7 +278,7 @@ private fun ChannelsTab(
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 320.dp),
+                columns = GridCells.Adaptive(minSize = 340.dp),
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(top = 18.dp),
@@ -276,54 +287,70 @@ private fun ChannelsTab(
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 items(channels, key = { it.channel.id }) { row ->
-                    val health = SourceHealthLabel.formatChannelSummary(row.sources)
+                    val aggregatedHealth = SourceHealthLabel.aggregateChannelHealth(row.sources)
                     TvCard(
                         onClick = { onPlayChannel(row.channel) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = row.channel.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
+                            ChannelLogo(
+                                channelName = row.channel.name,
+                                logoUrl = row.channel.logoUrl,
+                                client = client,
                             )
-                            val quality = row.primary.quality
-                            if (!quality.isNullOrBlank()) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = row.channel.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    val quality = row.primary.quality
+                                    if (!quality.isNullOrBlank()) {
+                                        Text(
+                                            text = quality,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.primary,
+                                            modifier = Modifier
+                                                .padding(start = 10.dp)
+                                                .clip(TvShape)
+                                                .border(1.dp, palette.lineStrong, TvShape)
+                                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                val sourceCountLabel = if (row.sources.size == 1) {
+                                    "1 fuente"
+                                } else {
+                                    "${row.sources.size} fuentes"
+                                }
                                 Text(
-                                    text = quality,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.primary,
-                                    modifier = Modifier
-                                        .padding(start = 10.dp)
-                                        .clip(TvShape)
-                                        .border(1.dp, palette.lineStrong, TvShape)
-                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    text = "${row.channel.group} · $sourceCountLabel",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.ink2,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            val sourceCountLabel = if (row.sources.size == 1) "1 fuente" else "${row.sources.size} fuentes"
-                            Text(
-                                text = "${row.channel.group} · $sourceCountLabel",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.ink2,
-                            )
-                            HealthIndicator(badge = health)
-                        }
+                        SignalBarIndicator(health = aggregatedHealth)
                     }
                 }
             }
@@ -332,24 +359,35 @@ private fun ChannelsTab(
 }
 
 @Composable
-private fun HealthIndicator(badge: SourceHealthBadge) {
+private fun SignalBarIndicator(health: SourceHealth) {
     val palette = BootLeagueThemeTokens.palette
-    val dotColor = when (badge.tier) {
-        HealthTier.Ok -> palette.tierOk
-        HealthTier.Warn -> palette.tierWarn
-        HealthTier.Bad -> palette.tierBad
-        HealthTier.Idle -> palette.tierIdle
-    }
+    val segments = remember(health) { SourceHealthLabel.signalBarSegments(health) }
+    val badge = remember(health) { SourceHealthLabel.format(health) }
+
     Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(TvShape)
-                .background(dotColor),
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            segments.forEach { segment ->
+                val color = when (segment) {
+                    SignalSegment.Ok -> palette.tierOk
+                    SignalSegment.Fail -> palette.tierBad
+                    SignalSegment.Unchecked -> palette.tierIdle.copy(alpha = 0.35f)
+                }
+                Box(
+                    modifier = Modifier
+                        .width(10.dp)
+                        .height(6.dp)
+                        .clip(TvShape)
+                        .background(color),
+                )
+            }
+        }
         Text(
             text = badge.label,
             style = MaterialTheme.typography.bodySmall,
@@ -387,6 +425,8 @@ private fun AgendaTab(
         return
     }
 
+    val grouped = remember(events) { MadridServiceDay.groupEvents(events) }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -394,56 +434,104 @@ private fun AgendaTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
-        items(events.sortedBy { it.startsAt }, key = { it.id }) { event ->
-            val matches = matchedChannels(event)
-            val whenText = EventAgendaFormat.formatWhenLabel(event)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(TvShape)
-                    .background(palette.surface)
-                    .border(1.dp, palette.lineStrong, TvShape)
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = whenText,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = palette.primary,
-                        )
-                        Text(
-                            text = event.competition,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.ink2,
-                        )
-                    }
+        grouped.forEach { group ->
+            item(key = "header_${group.serviceDay}") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Text(
-                        text = event.title,
-                        style = MaterialTheme.typography.titleMedium,
+                        text = group.label,
+                        style = MaterialTheme.typography.titleLarge,
                         color = palette.ink,
                     )
-                    if (matches.isEmpty()) {
-                        Text(
-                            text = "Sin canal enlazado en tu catálogo.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.ink2,
-                        )
-                    } else {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(1.dp)
+                            .background(palette.line),
+                    )
+                }
+            }
+
+            items(group.items, key = { it.event.id }) { item ->
+                val event = item.event
+                val matches = matchedChannels(event)
+                val timeLabel = if (event.timeKnown) {
+                    EventAgendaFormat.formatWhenLabel(event)
+                } else {
+                    "Hora por confirmar"
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TvShape)
+                        .background(palette.surface)
+                        .border(1.dp, palette.lineStrong, TvShape)
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            matches.take(3).forEach { channel ->
-                                TvButton(
-                                    text = channel.name,
-                                    variant = TvButtonVariant.Primary,
-                                    onClick = { onPlayEventChannel(event, channel) },
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = timeLabel,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = palette.primary,
                                 )
+                                if (item.info.isMadrugada) {
+                                    Text(
+                                        text = "Madrugada",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.secondary,
+                                        modifier = Modifier
+                                            .clip(TvShape)
+                                            .border(1.dp, palette.secondary, TvShape)
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = event.competition,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.ink2,
+                            )
+                        }
+
+                        Text(
+                            text = event.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.ink,
+                        )
+
+                        if (matches.isEmpty()) {
+                            Text(
+                                text = "Sin canal enlazado en tu catálogo.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.ink2,
+                            )
+                        } else {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                matches.take(3).forEach { channel ->
+                                    TvButton(
+                                        text = "Ver ahora · ${channel.name}",
+                                        variant = TvButtonVariant.Primary,
+                                        onClick = { onPlayEventChannel(event, channel) },
+                                    )
+                                }
                             }
                         }
                     }

@@ -433,6 +433,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return listOf("Todos") + catalog.channels.map { it.group }.distinct().sorted()
     }
 
+    fun groupCounts(): Map<String, Int> {
+        val catalog = _home.value.catalog ?: return mapOf("Todos" to 0)
+        val playable = catalog.channels.filter { channel ->
+            SourceOrdering.sourcesForChannel(catalog.sources, channel.id).isNotEmpty()
+        }
+        val counts = linkedMapOf("Todos" to playable.size)
+        playable.groupingBy { it.group }.eachCount().forEach { (group, count) ->
+            counts[group] = count
+        }
+        return counts
+    }
+
     fun matchedChannels(event: AgendaEvent): List<Channel> {
         val catalog = _home.value.catalog ?: return emptyList()
         return EventMatching.matchChannelsForEvent(event, catalog.channels)

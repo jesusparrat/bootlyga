@@ -77,7 +77,9 @@ class MainActivity : ComponentActivity() {
                         )
                         AppScreen.Home -> HomeScreen(
                             ui = home,
+                            client = client,
                             groups = viewModel.groups(),
+                            groupCounts = viewModel.groupCounts(),
                             channels = viewModel.channelsForHome(),
                             onTab = viewModel::selectHomeTab,
                             onGroup = viewModel::selectGroup,
