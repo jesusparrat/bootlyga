@@ -3,6 +3,7 @@ package es.bootleague.tv.update
 import android.app.Application
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
+import es.bootleague.tv.BuildConfig
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
@@ -29,8 +30,8 @@ class UpdateViewModelTest {
     val mainDispatcher = MainDispatcherRule()
 
     private val testRemote = OtaLatest(
-        versionCode = 2,
-        versionName = "0.2.0-test",
+        versionCode = BuildConfig.VERSION_CODE + 1,
+        versionName = "0.${BuildConfig.VERSION_CODE + 1}.0-test",
         apkUrl = "https://example.test/bootleague.apk",
         sha256 = "0123456789abcdef".repeat(4),
         notes = "",
